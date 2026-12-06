@@ -8,7 +8,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Plus, RefreshCw, ChevronDown, ChevronUp, User, Phone, ShoppingBag, Search, X, Printer } from "lucide-react";
+import { Plus, RefreshCw, ChevronDown, ChevronUp, User, Phone, ShoppingBag, Search, X, Printer, Pencil } from "lucide-react";
 // The standalone `toast`, deliberately NOT the useToast() hook: useToast() registers its caller
 // in a module-level listener list that EVERY toast notifies, so a row calling it re-renders on
 // every toast anywhere in the app. With ~300 rows on "All Dates" that was a ~1.3 s freeze each
@@ -27,6 +27,7 @@ import { paymentLabel, matchesPaymentFilter, paymentFilterCounts, isDueOrder, co
 import { PaymentTag } from "@/components/PaymentTag";
 import { PaymentMethodDialog } from "@/components/PaymentMethodDialog";
 import { DueSettleDialog } from "@/components/DueSettleDialog";
+import { EditOrderDialog } from "@/components/EditOrderDialog";
 import { printBillFallback, BROWSER_BILL_TOAST } from "@/lib/printBill";
 import { useOrderHistorySync } from "@/lib/orderHistorySync";
 import { describeApiError } from "@/lib/apiError";
@@ -62,6 +63,7 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
   const [expanded, setExpanded] = useState(false);
   const [editingPayment, setEditingPayment] = useState(false);
   const [settlingDue, setSettlingDue] = useState(false);
+  const [editingOrder, setEditingOrder] = useState(false);
 
   // Only a payment RECEIVED today can be corrected — the server enforces the same three
   // conditions (shared/paymentEdit.ts); this just hides a button that would 400. "Today" is the day
@@ -262,6 +264,19 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
             </Select>
           </div>
 
+          {order.status !== "cancelled" && (
+            <button
+              type="button"
+              aria-label={`Edit order ${serialNum(order.id)}`}
+              title="Customer, payment, e-bill"
+              onClick={(e) => { e.stopPropagation(); setEditingOrder(true); }}
+              className="flex h-11 w-11 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl border transition-colors hover:bg-[var(--green-50)]"
+              style={{ borderColor: "var(--line)", background: "var(--paper-0)", color: "var(--green-800)" }}
+            >
+              <Pencil className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
           <motion.div whileTap={{ scale: 0.85 }}>
             {expanded
               ? <ChevronUp className="w-4 h-4 text-gray-400" />
@@ -443,6 +458,16 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
           useAuth query observer and a planPaymentEdit() run on every render. */}
       {editingPayment && (
         <PaymentMethodDialog open onOpenChange={setEditingPayment} order={order} />
+      )}
+      {editingOrder && (
+        <EditOrderDialog
+          order={order}
+          onClose={() => setEditingOrder(false)}
+          // Close this dialog first, then open the PIN dialog — two stacked Radix dialogs plus a
+          // PinGuard is exactly the setup CLAUDE.md warns loses taps.
+          onChangePayment={canEditPayment ? () => { setEditingOrder(false); setEditingPayment(true); } : undefined}
+          onSettleDue={canSettleDue ? () => { setEditingOrder(false); setSettlingDue(true); } : undefined}
+        />
       )}
       {settlingDue && (
         <DueSettleDialog
