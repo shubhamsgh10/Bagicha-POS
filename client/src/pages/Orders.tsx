@@ -215,14 +215,14 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
               </span>
               {/* The amount block on the right is hidden below sm, and the tag lives with it
                   there — so on a phone it rides here instead, next to the customer line. */}
-              <PaymentTag order={order} className="sm:hidden" onSettleDue={canSettleDue ? () => setSettlingDue(true) : undefined} />
+              <PaymentTag order={order} className="sm:hidden" />
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0 sm:ml-3 max-sm:w-full">
           {/* How it was paid, read just before the amount it refers to. */}
-          <PaymentTag order={order} className="hidden sm:inline-flex" onSettleDue={canSettleDue ? () => setSettlingDue(true) : undefined} />
+          <PaymentTag order={order} className="hidden sm:inline-flex" />
 
           {/* amount */}
           <div className="text-right mr-1 max-sm:mr-auto max-sm:text-left">
@@ -307,25 +307,8 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
                   {
                     label: "Payment",
                     value: order.paymentStatus === "paid" ? (paymentLabel(order) || "Cash") : order.paymentStatus === "pending" && order.status === "served" ? "Due" : "—",
-                    // A due is always one tap from "Settle due" (Cash / UPI / Part). A settled order can
-                    // be corrected while its paid day is today — staff tap the wrong method more often
-                    // than they miscount money, and it only surfaces when the cash book disagrees at
-                    // closing. Correcting it cannot change the amount — see shared/paymentEdit.ts.
-                    action: canSettleDue ? (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); setSettlingDue(true); }}
-                        className="text-[10px] font-semibold text-amber-700 hover:text-amber-800 underline underline-offset-2 mt-0.5"
-                      >
-                        Settle due
-                      </button>
-                    ) : canEditPayment ? (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); setEditingPayment(true); }}
-                        className="text-[10px] font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 mt-0.5"
-                      >
-                        Change
-                      </button>
-                    ) : null,
+                    // Display only. Changing the method / settling a due is done ONLY from the row's
+                    // pencil (Edit Order dialog), by the owner's choice — one place for every correction.
                   },
                   ...(order.createdByName ? [{ label: "Served By", value: order.createdByName }] : []),
                   ...(parseFloat(order.shortfallAmount || 0) > 0 ? [{ label: "Written Off", value: fmt(parseFloat(order.shortfallAmount)) }] : []),
