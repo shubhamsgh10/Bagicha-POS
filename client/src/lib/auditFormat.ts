@@ -35,6 +35,8 @@ export const ACTION_LABELS: Record<string, ActionLabel> = {
   // Not red: the amount collected is unchanged by construction (shared/paymentEdit.ts) —
   // this is a corrected label, not money forgiven.
   "order.payment_method_edit": { label: "Payment Method Changed", color: "bg-indigo-100 text-indigo-800" },
+  // Name/number added or corrected after the fact (Order History → Edit Order). Not money.
+  "order.customer_edit":  { label: "Customer Edited", color: "bg-sky-100 text-sky-800" },
   // A customer paying an open tab. Money IS collected here (unlike the correction above), so it is
   // green like a payment — a write-off, if any, gets its own red row.
   "order.due_settled":    { label: "Due Settled",    color: "bg-emerald-100 text-emerald-800" },
@@ -88,6 +90,11 @@ export function metaSummary(action: string, meta: Record<string, unknown> | null
       changeAmount: meta.changeAmount as string | number | null | undefined,
     }) || meta.paymentMethod;
     return `₹${meta.paidAmount} via ${via}${Number(meta.shortfallAmount) > 0 ? ` (₹${meta.shortfallAmount} short)` : ""}`;
+  }
+  if (action === "order.customer_edit") {
+    const who = (name: unknown, phone: unknown) =>
+      [name, phone].filter((v) => typeof v === "string" && v.trim() !== "").join(" · ") || "Walk-in";
+    return `${who(meta.beforeName, meta.beforePhone)} → ${who(meta.afterName, meta.afterPhone)}`;
   }
   if (action === "order.payment_method_edit") return `${meta.beforeLabel} → ${meta.afterLabel} (₹${meta.collectedTotal} unchanged) — ${meta.reason ?? ""}${approvedSuffix(meta)}`;
   if (action === "order.due_settled") {
