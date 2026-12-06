@@ -88,6 +88,7 @@ import { menuPriceError, menuSizesError } from "@shared/menuValidation";
 import { deriveBillTotals } from "@shared/orderPricing";
 import { orderEditBlock, isNoopItemsSave, kitchenTicketLines, discountNeedsApproval } from "@shared/orderItemsSave";
 import { buildSpecialInstructions } from "@shared/orderItemText";
+import { normalizeCustomerPhone, normalizeCustomerName, isNewCustomerOnOrder, customerChanged } from "@shared/orderCustomerEdit";
 import { isKotSkipped } from "@shared/kotStations";
 import { ROLE_LEVEL, grantElevation, hasElevation, requireElevation, requireFreshPin, freshPinApprover } from "./elevation";
 import { requireAuth, requireAdmin, requireManagerOrAdmin } from "./authGuards";
@@ -2738,7 +2739,7 @@ export async function registerRoutes(
       const id = parseInt(req.params.id);
       const parsed = orderUpdateAllowlist.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: "Invalid order data" });
-      const orderData = parsed.data;
+      const orderData: any = { ...parsed.data };
       const existing = await storage.getOrderById(id);
       if (!existing) return res.status(404).json({ error: "Order not found", code: "not_found" });
       // Status is only a kitchen-progress label here — cancel, recall and settle each have their own
@@ -2747,6 +2748,26 @@ export async function registerRoutes(
         const block = planStatusChange(existing as any, orderData.status as string);
         if (block) return res.status(block.status).json({ error: block.error, code: block.code });
       }
+
+      // Customer details (Order History → Edit Order). Any staff may set them, on any non-cancelled
+      // order, settled ones included — that is what lets a customer get an e-bill after paying.
+      const touchesCustomer = orderData.customerName !== undefined || orderData.customerPhone !== undefined;
+      if (touchesCustomer) {
+        if ((existing as any).status === "cancelled") {
+          return res.status(409).json({ error: "This order was cancelled", code: "cancelled" });
+        }
+        if (orderData.customerPhone !== undefined) {
+          const phone = normalizeCustomerPhone(orderData.customerPhone);
+          if (phone === "invalid") return res.status(400).json({ error: "Enter a 10-digit WhatsApp number", code: "bad_phone" });
+          orderData.customerPhone = phone;
+        }
+        if (orderData.customerName !== undefined) {
+          const name = normalizeCustomerName(orderData.customerName);
+          if (name === "too_long") return res.status(400).json({ error: "Name is too long (80 characters max)", code: "bad_name" });
+          orderData.customerName = name;
+        }
+      }
+
       const order = await storage.updateOrderIfState(id, orderData, {
         status: (existing as any).status,
         paymentStatus: (existing as any).paymentStatus,
@@ -2754,6 +2775,34 @@ export async function registerRoutes(
       if (!order) {
         return res.status(409).json({ error: "This order changed while you were editing it — refresh and try again.", code: "conflict" });
       }
+
+      if (touchesCustomer) {
+        const before = { name: (existing as any).customerName ?? null, phone: (existing as any).customerPhone ?? null };
+        const after = { name: order.customerName ?? null, phone: order.customerPhone ?? null };
+        if (customerChanged(before, after)) {
+          // Awaited before the response (CLAUDE.md: audit rows on order paths must not be lost to a
+          // frozen serverless function). logAudit never throws.
+          await logAudit(req, "order.customer_edit", "order", id, {
+            orderNumber: order.orderNumber,
+            beforeName: before.name, beforePhone: before.phone,
+            afterName: after.name, afterPhone: after.phone,
+          });
+          // First customer ever on this order → count the visit once, exactly like POST /api/orders
+          // does at creation. No loyalty points, no settlement WhatsApp, no feedback (out of scope).
+          // (Shop-PC local mode: CRM rows are cloud-owned; the replayed request does this.)
+          const crmKey = (after.phone?.trim() || after.name?.trim());
+          if (crmKey && isNewCustomerOnOrder(before, after) && process.env.BAGICHA_LOCAL_MODE !== "1") {
+            const crmName = after.name ?? crmKey;
+            logOrderPlaced(
+              crmKey, crmName, after.phone,
+              order.id, order.orderNumber, parseFloat(String(order.totalAmount))
+            ).catch(e => console.warn("[CRM] logOrderPlaced (customer edit) failed:", e));
+            runSegmentationForCustomer(crmKey, crmName, after.phone)
+              .catch(e => console.warn("[CRM] segmentation (customer edit) failed:", e));
+          }
+        }
+      }
+
       broadcast({ type: 'ORDER_UPDATE', order });
       res.json(order);
     } catch (error) {
