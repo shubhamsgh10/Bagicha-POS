@@ -82,6 +82,8 @@ export async function ensureLocalSchema(
     }
   }
   if (await has("local_leases")) keptLeases = (await client.query(`SELECT kind, start_value, end_value, next_value, issued_at FROM local_leases`)).rows as any[];
+  // Which device token those blocks belong to (localNumbers.ts) travels with them.
+  const keptOwner = metaExists ? await getMeta(client, "lease_owner") : null;
 
   await client.transaction(async (tx) => {
     const existing = await tx.query<{ tablename: string }>(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'`);
@@ -91,6 +93,7 @@ export async function ensureLocalSchema(
     for (const s of statements) await tx.exec(s);
     for (const s of LOCAL_AUX_STATEMENTS) await tx.exec(s);
     await tx.query(`INSERT INTO local_meta (key, value) VALUES ('schema_hash', $1)`, [hash]);
+    if (keptOwner !== null) await tx.query(`INSERT INTO local_meta (key, value) VALUES ('lease_owner', $1)`, [keptOwner]);
     for (const l of keptLeases) {
       await tx.query(`INSERT INTO local_leases (kind, start_value, end_value, next_value, issued_at) VALUES ($1,$2,$3,$4,$5)`,
         [l.kind, l.start_value, l.end_value, l.next_value, l.issued_at]);

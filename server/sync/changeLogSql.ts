@@ -179,7 +179,16 @@ export const COUNTER_BLOCK_SQL = `UPDATE restaurant_settings
   WHERE id = 1 RETURNING (settings ->> $1::text)::int AS value`;
 export const INSERT_LEASE_SQL = `INSERT INTO device_leases (device_id, kind, start_value, end_value, next_value)
   VALUES ($1, $2, $3, $4, $3) RETURNING id, kind, start_value, end_value`;
-/** Does one of the device's leases of this kind contain $3? $1 device, $2 kind. */
-export const IN_LEASE_SQL = `SELECT 1 FROM device_leases WHERE device_id = $1 AND kind = $2 AND start_value <= $3::bigint AND end_value >= $3::bigint LIMIT 1`;
+/**
+ * Does a lease of this kind containing $3 belong to the device ($1), or to a REVOKED device? $2 kind.
+ * A revoked device can never use its blocks again, so the device that replaced it (the same shop PC
+ * re-paired with a new token, 27 Nov 2026) may replay the numbers it already printed from them. An
+ * active device's blocks stay private to it. Ids and order numbers are UNIQUE, so a number can still
+ * only ever be used once.
+ */
+export const IN_LEASE_SQL = `SELECT 1 FROM device_leases l
+  WHERE l.kind = $2 AND l.start_value <= $3::bigint AND l.end_value >= $3::bigint
+    AND (l.device_id = $1 OR EXISTS (SELECT 1 FROM sync_devices d WHERE d.id = l.device_id AND d.revoked_at IS NOT NULL))
+  LIMIT 1`;
 /** The order's updated_at at microsecond precision, as text. $1 id. */
 export const ORDER_UPDATED_AT_SQL = `SELECT to_char(updated_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS u FROM orders WHERE id = $1`;

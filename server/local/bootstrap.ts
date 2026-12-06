@@ -4,6 +4,7 @@
 // Phase 4 (offline writes): reads come from PGlite, the replay-list writes run locally through the
 // normal routes and are queued in the outbox, sign-in / PIN checks use the synced verifiers, number
 // leases supply ids / bill / KOT numbers, and a background replayer re-sends the outbox to the cloud.
+import crypto from "node:crypto";
 import type { Express, NextFunction, Request, RequestHandler, Response } from "express";
 import { readLocalModeConfig, type LocalModeConfig } from "./localMode";
 import { ensureLocalSchema } from "./localSchema";
@@ -59,6 +60,19 @@ export async function bootLocalMode(): Promise<LocalRuntime> {
   const leases = createLeaseManager({
     client: localClient,
     isOnline: () => workerRef?.status().online ?? false,
+    // Blocks belong to the pairing that leased them: a re-paired PC must not keep the old one's numbers.
+    ownerKey: crypto.createHash("sha256").update(cfg.deviceToken).digest("hex"),
+    fetchOwnLeases: async () => {
+      const ac = new AbortController();
+      const t = setTimeout(() => ac.abort(), 10_000);
+      try {
+        const res = await fetch(`${cfg.cloudUrl}/api/sync/leases`, { headers: authHeaders(), signal: ac.signal });
+        if (!res.ok) throw new Error(`cloud answered ${res.status}`);
+        return ((await res.json()) as { leases: Array<{ kind: string; start: number; end: number }> }).leases;
+      } finally {
+        clearTimeout(t);
+      }
+    },
     onCounter: (field, value) => settings.noteCounterAdvanced(field, value),
     requestLease: async (kind) => {
       const ac = new AbortController();

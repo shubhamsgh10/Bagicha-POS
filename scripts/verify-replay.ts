@@ -371,6 +371,19 @@ async function main() {
   nums = await leases.acceptReplayNumbers(runner, 1, {}, true);
   check("nothing supplied means nothing used (cloud issues)", nums.ok && nums.id === undefined && nums.billNo === undefined && nums.kotNo === undefined);
 
+  // Re-pairing (27 Nov 2026): the shop PC's old device was revoked and a new token created, but the PC
+  // still held (and had printed) numbers from the OLD device's blocks. Those blocks can never be used by
+  // their revoked owner again, so another valid device may replay them; an ACTIVE device's blocks stay private.
+  await q(`INSERT INTO sync_devices (id, name, token_hash) VALUES (1, 'old pairing', 'h1'), (2, 'new pairing', 'h2')`);
+  nums = await leases.acceptReplayNumbers(runner, 2, bodyOk, true);
+  check("an ACTIVE device's numbers are still a lease_violation for another device", !nums.ok && nums.code === "lease_violation");
+  await q(`UPDATE sync_devices SET revoked_at = now() WHERE id = 1`);
+  nums = await leases.acceptReplayNumbers(runner, 2, bodyOk, true);
+  check("a REVOKED device's numbers are accepted from the device that replaced it", nums.ok && nums.id === a.start + 1 && nums.billNo === bill1.start + 2 && nums.kotNo === kot1.start + 1, JSON.stringify(nums));
+  nums = await leases.acceptReplayNumbers(runner, 2, { clientId: b.end + 1000 }, true);
+  check("a number outside every block is still refused", !nums.ok);
+  await q(`DELETE FROM sync_devices WHERE id IN (1, 2)`);
+
   // hourly cap
   let capped = "";
   try { for (let i = 0; i < LEASE_MAX_PER_HOUR + 2; i++) await tx(() => leases.issueLeaseIn(runner, 3, "kot_counter", 1)); } catch (e: any) { capped = e?.code ?? ""; }
