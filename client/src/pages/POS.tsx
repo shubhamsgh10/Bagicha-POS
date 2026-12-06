@@ -19,6 +19,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Plus, Minus, X, ShoppingCart, Search, Trash2, Edit2, ArrowLeft, LayoutGrid, Printer, MessageCircle, ChevronDown, Lock, User, Phone, Clock, MapPin } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { ToastAction } from "@/components/ui/toast";
+import { openWaWindow } from "@/lib/waWindow";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { serialNum } from "@/lib/orderDisplay";
 import { SettlementDialog, type SettlementData } from "@/components/SettlementDialog";
@@ -159,17 +160,6 @@ function longPressHandlers(onLongPress: () => void) {
 }
 
 
-/**
- * Points the window the E-Bill tap opened at the WhatsApp link, or opens one. false = nothing could be opened
- * (the caller then offers an "Open WhatsApp" action that runs from a fresh click).
- */
-function openWaWindow(popup: Window | null, url: string): boolean {
-  if (popup && !popup.closed) { popup.location.href = url; return true; }
-  const w = window.open(url, "_blank");
-  // Electron denies window.open() and hands the link to the system browser itself, so a null return there is
-  // not "blocked".
-  return !!w || !!window.electronAPI?.isElectron;
-}
 
 
 
@@ -2929,10 +2919,24 @@ export default function POS() {
               {hasItems && (
                 <button type="button" disabled={isOff("clearCart")}
                   onClick={() => go("clearCart", "Clear All Items", handleClearAll)}
+                  // Icon-only while "Cancel order" is shown, so both fit a 360 px phone header.
+                  aria-label="Clear all items"
                   className="h-[34px] px-2 flex items-center gap-1 text-[11.5px] font-bold disabled:opacity-40 disabled:cursor-not-allowed"
                   style={{ color: "var(--danger)" }}>
-                  <Trash2 className="w-[13px] h-[13px]" />Clear
+                  <Trash2 className="w-[13px] h-[13px]" />{!activeOrderId && "Clear"}
                   {activeRole === "staff" && <Lock className="w-2.5 h-2.5" />}
+                </button>
+              )}
+              {/* The desktop Actions menu (and its Cancel Order) lives in the md+ top bar, so a phone had no
+                  direct way to cancel. Same gate, PIN, reason and confirm dialog as the desktop item. Only for a
+                  saved order; compact already excludes Section POS. */}
+              {activeOrderId && (
+                <button type="button" disabled={isOff("cancelOrder")}
+                  onClick={() => go("cancelOrder", "Cancel Order", () => setShowCancelConfirm(true))}
+                  className="relative h-[34px] px-2 flex items-center gap-1 text-[11.5px] font-bold disabled:opacity-40 disabled:cursor-not-allowed after:absolute after:inset-x-0 after:-inset-y-[5px] after:content-['']"
+                  style={{ color: "var(--danger)" }}>
+                  <X className="w-[13px] h-[13px]" aria-hidden="true" />Cancel order
+                  {isOff("cancelOrder") && <Lock className="w-2.5 h-2.5" />}
                 </button>
               )}
             </div>

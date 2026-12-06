@@ -4,6 +4,10 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { LEASE_KINDS, LEASE_DEFAULT_SIZE, type LeaseKind } from "../../shared/syncTables";
 import { noteIssued } from "./outbox";
+import { getMeta, setMeta } from "./localSchema";
+
+/** local_meta key: which device token (hash) the stored blocks were leased under. */
+export const LEASE_OWNER_META = "lease_owner";
 
 /** Refill when fewer than this share of the default block is left. */
 // Top up at half a block, so the PC holds 15–45 numbers: enough for a typical offline hour.
@@ -41,6 +45,15 @@ export interface LeaseManagerOptions {
   /** POST /api/sync/lease; rejects when the cloud is unreachable. */
   requestLease(kind: LeaseKind): Promise<{ start: number; end: number }>;
   isOnline(): boolean;
+  /**
+   * Identifies the device token (pairing) the blocks are leased under: a hash of the token, never the
+   * token itself. Blocks stored under a different owner are dropped at init (a re-paired PC must not
+   * keep using the old pairing's numbers: the cloud refuses them while the old device is active).
+   * Omitted = ownership is not tracked.
+   */
+  ownerKey?: string;
+  /** GET /api/sync/leases: every block the cloud issued to this token. Used once for blocks stored before the owner was recorded. */
+  fetchOwnLeases?(): Promise<Array<{ kind: string; start: number; end: number }>>;
   /** Keeps the settings display of the counter in step. */
   onCounter?(field: "billCounter" | "kotCounter", value: number): void;
   log?(msg: string): void;
@@ -54,6 +67,8 @@ export function createLeaseManager(opts: LeaseManagerOptions): LeaseManager {
   const blocks: Record<LeaseKind, Block[]> = { order_id: [], bill_counter: [], kot_counter: [] };
   let persistChain: Promise<unknown> = Promise.resolve();
   let refilling = false;
+  // true once the stored blocks are known to belong to opts.ownerKey (or ownership is not tracked).
+  let ownerVerified = opts.ownerKey === undefined;
 
   const persist = (b: Block) => {
     const v = b.next;
@@ -67,6 +82,24 @@ export function createLeaseManager(opts: LeaseManagerOptions): LeaseManager {
   }
 
   async function init(): Promise<void> {
+    if (opts.ownerKey !== undefined) {
+      const stored = await getMeta(client, LEASE_OWNER_META);
+      if (stored === opts.ownerKey) {
+        ownerVerified = true;
+      } else if (stored !== null) {
+        // Re-paired: these blocks belong to the old device. The cloud refuses them while that device
+        // is active, and they are stale besides; the new pairing leases its own on the next cycle.
+        const n = (await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM local_leases`)).rows[0].n;
+        await client.query(`DELETE FROM local_leases`);
+        await setMeta(client, LEASE_OWNER_META, opts.ownerKey);
+        ownerVerified = true;
+        log(`this PC was paired with a new device token: dropped ${n} number block(s) leased to the old one`);
+      } else if ((await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM local_leases`)).rows[0].n === 0) {
+        await setMeta(client, LEASE_OWNER_META, opts.ownerKey);
+        ownerVerified = true;
+      }
+      // else: blocks stored before the owner was recorded; verifyOwnership() checks them once online.
+    }
     const r = await client.query<{ id: number; kind: LeaseKind; end_value: string; next_value: string; start_value: string }>(
       `SELECT id, kind, start_value::text, end_value::text, next_value::text FROM local_leases ORDER BY id`);
     for (const k of LEASE_KINDS) blocks[k] = [];
@@ -100,10 +133,39 @@ export function createLeaseManager(opts: LeaseManagerOptions): LeaseManager {
     log(`leased ${kind} ${l.start}..${l.end}`);
   }
 
+  /**
+   * Blocks stored before the owner was recorded (PCs set up before 6 Dec 2026): keep only those the
+   * cloud issued to THIS token. An unreachable or older cloud (no endpoint) leaves everything as is
+   * and the check runs again next cycle.
+   */
+  async function verifyOwnership(): Promise<void> {
+    if (ownerVerified || opts.ownerKey === undefined || !opts.fetchOwnLeases) return;
+    let own: Array<{ kind: string; start: number; end: number }>;
+    try {
+      own = await opts.fetchOwnLeases();
+      if (!Array.isArray(own)) throw new Error("malformed answer");
+    } catch (e: any) {
+      log(`could not check which number blocks belong to this PC: ${e?.message ?? e}`);
+      return;
+    }
+    const rows = (await client.query<{ id: number; kind: string; s: string; e: string }>(
+      `SELECT id, kind, start_value::text AS s, end_value::text AS e FROM local_leases`)).rows;
+    const foreign = rows.filter((row) => !own.some((l) => l.kind === row.kind && Number(l.start) <= Number(row.s) && Number(row.e) <= Number(l.end)));
+    if (foreign.length) {
+      const ids = foreign.map((f) => f.id);
+      await client.query(`DELETE FROM local_leases WHERE id = ANY($1::int[])`, [ids]);
+      for (const k of LEASE_KINDS) blocks[k] = blocks[k].filter((b) => !ids.includes(b.id));
+      log(`dropped ${foreign.length} number block(s) not leased to this device token: ${foreign.map((f) => `${f.kind} ${f.s}..${f.e}`).join(", ")}`);
+    }
+    await setMeta(client, LEASE_OWNER_META, opts.ownerKey);
+    ownerVerified = true;
+  }
+
   async function refillIfLow(): Promise<void> {
     if (refilling || !opts.isOnline()) return;
     refilling = true;
     try {
+      await verifyOwnership().catch((e: any) => log(`lease ownership check failed: ${e?.message ?? e}`));
       for (const kind of LEASE_KINDS) {
         try {
           if (remaining(kind) < LEASE_REFILL_BELOW) await refillKind(kind);

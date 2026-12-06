@@ -8,7 +8,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Plus, RefreshCw, ChevronDown, ChevronUp, User, Phone, ShoppingBag, Search, X, Printer } from "lucide-react";
+import { Plus, RefreshCw, ChevronDown, ChevronUp, User, Phone, ShoppingBag, Search, X, Printer, Pencil } from "lucide-react";
 // The standalone `toast`, deliberately NOT the useToast() hook: useToast() registers its caller
 // in a module-level listener list that EVERY toast notifies, so a row calling it re-renders on
 // every toast anywhere in the app. With ~300 rows on "All Dates" that was a ~1.3 s freeze each
@@ -27,6 +27,7 @@ import { paymentLabel, matchesPaymentFilter, paymentFilterCounts, isDueOrder, co
 import { PaymentTag } from "@/components/PaymentTag";
 import { PaymentMethodDialog } from "@/components/PaymentMethodDialog";
 import { DueSettleDialog } from "@/components/DueSettleDialog";
+import { EditOrderDialog } from "@/components/EditOrderDialog";
 import { printBillFallback, BROWSER_BILL_TOAST } from "@/lib/printBill";
 import { useOrderHistorySync } from "@/lib/orderHistorySync";
 import { describeApiError } from "@/lib/apiError";
@@ -62,6 +63,7 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
   const [expanded, setExpanded] = useState(false);
   const [editingPayment, setEditingPayment] = useState(false);
   const [settlingDue, setSettlingDue] = useState(false);
+  const [editingOrder, setEditingOrder] = useState(false);
 
   // Only a payment RECEIVED today can be corrected — the server enforces the same three
   // conditions (shared/paymentEdit.ts); this just hides a button that would 400. "Today" is the day
@@ -213,14 +215,14 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
               </span>
               {/* The amount block on the right is hidden below sm, and the tag lives with it
                   there — so on a phone it rides here instead, next to the customer line. */}
-              <PaymentTag order={order} className="sm:hidden" onSettleDue={canSettleDue ? () => setSettlingDue(true) : undefined} />
+              <PaymentTag order={order} className="sm:hidden" />
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0 sm:ml-3 max-sm:w-full">
           {/* How it was paid, read just before the amount it refers to. */}
-          <PaymentTag order={order} className="hidden sm:inline-flex" onSettleDue={canSettleDue ? () => setSettlingDue(true) : undefined} />
+          <PaymentTag order={order} className="hidden sm:inline-flex" />
 
           {/* amount */}
           <div className="text-right mr-1 max-sm:mr-auto max-sm:text-left">
@@ -262,6 +264,19 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
             </Select>
           </div>
 
+          {order.status !== "cancelled" && (
+            <button
+              type="button"
+              aria-label={`Edit order ${serialNum(order.id)}`}
+              title="Customer, payment, e-bill"
+              onClick={(e) => { e.stopPropagation(); setEditingOrder(true); }}
+              className="flex h-11 w-11 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl border transition-colors hover:bg-[var(--green-50)]"
+              style={{ borderColor: "var(--line)", background: "var(--paper-0)", color: "var(--green-800)" }}
+            >
+              <Pencil className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
           <motion.div whileTap={{ scale: 0.85 }}>
             {expanded
               ? <ChevronUp className="w-4 h-4 text-gray-400" />
@@ -292,25 +307,8 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
                   {
                     label: "Payment",
                     value: order.paymentStatus === "paid" ? (paymentLabel(order) || "Cash") : order.paymentStatus === "pending" && order.status === "served" ? "Due" : "—",
-                    // A due is always one tap from "Settle due" (Cash / UPI / Part). A settled order can
-                    // be corrected while its paid day is today — staff tap the wrong method more often
-                    // than they miscount money, and it only surfaces when the cash book disagrees at
-                    // closing. Correcting it cannot change the amount — see shared/paymentEdit.ts.
-                    action: canSettleDue ? (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); setSettlingDue(true); }}
-                        className="text-[10px] font-semibold text-amber-700 hover:text-amber-800 underline underline-offset-2 mt-0.5"
-                      >
-                        Settle due
-                      </button>
-                    ) : canEditPayment ? (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); setEditingPayment(true); }}
-                        className="text-[10px] font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 mt-0.5"
-                      >
-                        Change
-                      </button>
-                    ) : null,
+                    // Display only. Changing the method / settling a due is done ONLY from the row's
+                    // pencil (Edit Order dialog), by the owner's choice — one place for every correction.
                   },
                   ...(order.createdByName ? [{ label: "Served By", value: order.createdByName }] : []),
                   ...(parseFloat(order.shortfallAmount || 0) > 0 ? [{ label: "Written Off", value: fmt(parseFloat(order.shortfallAmount)) }] : []),
@@ -443,6 +441,16 @@ const OrderDetailRow = memo(function OrderDetailRow({ order, onStatusChange }: {
           useAuth query observer and a planPaymentEdit() run on every render. */}
       {editingPayment && (
         <PaymentMethodDialog open onOpenChange={setEditingPayment} order={order} />
+      )}
+      {editingOrder && (
+        <EditOrderDialog
+          order={order}
+          onClose={() => setEditingOrder(false)}
+          // Close this dialog first, then open the PIN dialog — two stacked Radix dialogs plus a
+          // PinGuard is exactly the setup CLAUDE.md warns loses taps.
+          onChangePayment={canEditPayment ? () => { setEditingOrder(false); setEditingPayment(true); } : undefined}
+          onSettleDue={canSettleDue ? () => { setEditingOrder(false); setSettlingDue(true); } : undefined}
+        />
       )}
       {settlingDue && (
         <DueSettleDialog

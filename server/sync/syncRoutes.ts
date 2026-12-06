@@ -13,7 +13,7 @@ import {
   CURRENT_SNAPSHOT_SQL, PULL_SQL, snapshotSelectSql, snapshotPageSql, fetchRowsSql, collapseChanges, rowJsonSql,
 } from "./changeLogSql";
 import { attachAuth } from "./authBlob";
-import { issueLease, isLeaseKind, clampLeaseSize, LeaseError } from "./leases";
+import { issueLease, isLeaseKind, clampLeaseSize, LeaseError, listDeviceLeases } from "./leases";
 import { noteCounterAdvanced } from "../settingsStore";
 import { createDeviceToken, listDevices, revokeDevice, requireDeviceToken, type SyncDevice } from "./deviceAuth";
 
@@ -208,6 +208,20 @@ export function registerSyncRoutes(app: Express, requireAdmin: RequestHandler) {
       if (err instanceof LeaseError) return res.status(err.status).json({ message: err.message, code: err.code });
       console.error("[sync] lease failed:", err);
       res.status(500).json({ message: "Lease failed" });
+    }
+  });
+
+  // GET → { leases: [{ kind, start, end }] }: the blocks issued to THIS device token. The shop PC checks
+  // its stored blocks against it, so blocks left over from an earlier pairing are not used for new work.
+  app.get("/api/sync/leases", requireDeviceToken, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const device = (req as any).syncDevice as SyncDevice;
+      res.json({ leases: await listDeviceLeases(device.id) });
+    } catch (err) {
+      if (err instanceof LeaseError) return res.status(err.status).json({ message: err.message, code: err.code });
+      console.error("[sync] list leases failed:", err);
+      res.status(500).json({ message: "Could not list leases" });
     }
   });
 

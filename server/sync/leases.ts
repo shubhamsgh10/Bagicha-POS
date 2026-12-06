@@ -90,6 +90,13 @@ export async function issueLease(deviceId: number, kind: LeaseKind, size: number
   }
 }
 
+/** Every block issued to the device (cloud only). */
+export async function listDeviceLeases(deviceId: number): Promise<Array<{ kind: LeaseKind; start: number; end: number }>> {
+  const r = await cloudRunner().query(
+    `SELECT kind, start_value::text AS s, end_value::text AS e FROM device_leases WHERE device_id = $1 ORDER BY id`, [deviceId]);
+  return r.rows.map((x: any) => ({ kind: x.kind, start: Number(x.s), end: Number(x.e) }));
+}
+
 export async function valueInDeviceLease(runner: QueryRunner, deviceId: number, kind: LeaseKind, value: number): Promise<boolean> {
   if (!Number.isSafeInteger(value) || value < 1) return false;
   return (await runner.query(IN_LEASE_SQL, [deviceId, kind, value])).rows.length > 0;
