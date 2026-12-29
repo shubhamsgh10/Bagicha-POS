@@ -733,7 +733,9 @@ ipcMain.handle(IPC.PRINT_EXECUTE, async (_event, job: unknown) => {
   if (!isValidPrintJob(job)) {
     return { ok: false, error: "Invalid print job payload" };
   }
-  const j = job as PrintJob;
+  const raw = job as PrintJob;
+  // Only the one known origin value survives; anything else is a local job, as before.
+  const j: PrintJob = { ...raw, origin: raw.origin === "cloud" ? "cloud" : undefined };
   const jobId = printQueue!.enqueue({
     printJob: j,
     type: (j.ackType as "kot" | "bill") ?? "kot",

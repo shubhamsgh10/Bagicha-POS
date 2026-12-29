@@ -17,4 +17,6 @@ export interface PrintJob {
   orderId?: number;
   ackType?: "kot" | "bill";
   jobId?: number;
+  /** "cloud" = `jobId` is a cloud print_jobs row; release/ack must say so (shared/printJobOrigin.ts). */
+  origin?: "cloud";
 }

@@ -144,7 +144,12 @@ export async function createRealtimePublisher(
   const cluster = process.env.PUSHER_CLUSTER || "ap2";
   const channel = process.env.PUSHER_CHANNEL || "private-bagicha-pos";
 
-  if (appId && key && secret) {
+  // The shop PC's local server (BAGICHA_LOCAL_MODE=1) must never publish to the shared Pusher channel:
+  // its print_jobs ids live in its own database, and every Pusher PRINT_JOB is taken to be a CLOUD job
+  // (shared/printJobOrigin.ts) — a local one announced there would claim an unrelated cloud row.
+  const localMode = process.env.BAGICHA_LOCAL_MODE === "1";
+  if (localMode && appId && key && secret) console.warn("[realtime] local mode: Pusher credentials ignored");
+  if (appId && key && secret && !localMode) {
     try {
       const Pusher = (await import("pusher")).default;
       const pusher = new Pusher({ appId, key, secret, cluster, useTLS: true });
