@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
 import { useRealtime, type RealtimeMessage } from "@/hooks/useRealtime";
+import { useLocalSync } from "@/hooks/useLocalSync";
 import {
   claimAndExecute,
   canExecuteLocallyVerified,
@@ -21,6 +22,7 @@ async function electronExecutor(job: RemotePrintJob): Promise<void> {
     orderId: job.orderId,
     ackType: job.jobType,
     jobId: job.jobId,
+    origin: job.origin,
   });
   if (!result.ok) {
     throw new Error(result.error || "Electron print enqueue failed");
@@ -38,6 +40,22 @@ export function usePrintJobBridge(): void {
   const { isAuthenticated } = useAuth();
   const { connectionStatus, subscribe } = useRealtime();
   const lastStatusRef = useRef<string>(connectionStatus);
+
+  // Shop PC in local-first mode: this screen's API is the PC's own local server, but a phone's KOT/Bill
+  // is a CLOUD print_jobs row announced over Pusher (the local server never publishes there — it has no
+  // Pusher secret). Such jobs are tagged origin "cloud" so the local server forwards their claim /
+  // release / ack to the cloud; claimed locally they were never found and silently never printed
+  // (shared/printJobOrigin.ts). Only with the Pusher transport: on the local-WS transport every event
+  // comes from the local server itself.
+  const local = useLocalSync();
+  const cloudJobsViaLocal = local.localMode && !!import.meta.env.VITE_PUSHER_KEY;
+  const cloudJobsRef = useRef(cloudJobsViaLocal);
+  cloudJobsRef.current = cloudJobsViaLocal;
+  /** Local queue as always, plus the cloud's queue when this is the shop PC in local mode. */
+  const pollAll = () => {
+    void pollPendingJobs(electronExecutor, canClaim);
+    if (cloudJobsRef.current) void pollPendingJobs(electronExecutor, canClaim, "cloud");
+  };
 
   // Self-heal ownedPrinterIds/enabled from the durable, file-backed store before any
   // job-claiming below runs — this hook drives real claiming decisions on every mount
@@ -95,13 +113,13 @@ export function usePrintJobBridge(): void {
     if (didInitialPollRef.current) return;
     if (settings !== undefined) {
       didInitialPollRef.current = true;
-      void pollPendingJobs(electronExecutor, canClaim);
+      void pollPendingJobs(electronExecutor, canClaim); // the cloud's queue: the effect below
       return;
     }
     const timer = setTimeout(() => {
       if (didInitialPollRef.current) return;
       didInitialPollRef.current = true;
-      void pollPendingJobs(electronExecutor, canClaim);
+      void pollPendingJobs(electronExecutor, canClaim); // the cloud's queue: the effect below
     }, 5_000);
     return () => clearTimeout(timer);
   }, [settings, isAuthenticated]);
@@ -109,10 +127,20 @@ export function usePrintJobBridge(): void {
   useEffect(() => {
     if (!window.electronAPI?.isElectron || !isAuthenticated) return;
     if (connectionStatus === "Open" && lastStatusRef.current !== "Open") {
-      void pollPendingJobs(electronExecutor, canClaim);
+      pollAll();
     }
     lastStatusRef.current = connectionStatus;
   }, [connectionStatus, isAuthenticated]);
+
+  // Local mode is learned from a probe after mount, and the PC can be offline for a while: catch up on
+  // the cloud's queue once local mode is known and again each time the PC gets back online (a phone's
+  // KOT taken while the PC was offline waits there). Settings gate as for the first poll above.
+  const cloudOnline = cloudJobsViaLocal && local.online !== false;
+  const settingsLoaded = settings !== undefined;
+  useEffect(() => {
+    if (!window.electronAPI?.isElectron || !isAuthenticated || !cloudOnline || !settingsLoaded) return;
+    void pollPendingJobs(electronExecutor, canClaim, "cloud");
+  }, [cloudOnline, isAuthenticated, settingsLoaded]);
 
   // Every PRINT_JOB, through subscribe() — the lastMessage slot dropped the first of two jobs
   // broadcast back to back (one KOT tap routed to two printers), which then waited for the
@@ -129,6 +157,7 @@ export function usePrintJobBridge(): void {
         jobType: msg.jobType,
         printerId: msg.printerId,
         payload: msg.payload,
+        origin: cloudJobsRef.current ? "cloud" : undefined,
       },
       electronExecutor, canClaim,
     );

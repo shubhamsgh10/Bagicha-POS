@@ -11,6 +11,7 @@ import { ensureLocalSchema } from "./localSchema";
 import { createSyncWorker, type SyncWorker } from "./syncWorker";
 import { createCloudProxy, createCloudCaller } from "./cloudProxy";
 import { classifyWrite, isCloudFirstGet, isCloudOnlyGet, isLocalOnly } from "./localReadGate";
+import { isCloudPrintRequest } from "../../shared/printJobOrigin";
 import { getCursor, refreshPinMarkers } from "./applyChanges";
 import { createLeaseManager, type LeaseManager } from "./localNumbers";
 import { createReplayer, type Replayer } from "./replayWorker";
@@ -226,6 +227,16 @@ export async function installLocalGate(app: Express, rt: LocalRuntime, requireAu
     try {
       const path = req.originalUrl.split("?")[0];
       if (req.method === "OPTIONS" || isLocalOnly(path)) return next();
+
+      // A phone's KOT/Bill: the job is a CLOUD print_jobs row (claim / release / pending / ack tagged
+      // ?origin=cloud by the PC's print bridge). Answered here from the local copy it was never found.
+      // Passive: no read-your-writes pull (it would hold every claim up to 1.5 s) and a cloud 401 must
+      // not sign the PC out mid-service.
+      if (isCloudPrintRequest(path, req.query as Record<string, unknown>)) {
+        if (!online()) return res.status(503).json(ONLINE_ONLY_BODY);
+        (req as any).cloudPassive = true;
+        return proxy(req, res, next);
+      }
 
       // ── reads ──
       if (req.method === "GET" || req.method === "HEAD") {

@@ -101,6 +101,8 @@ export interface PrintJob {
   ackType?: "kot" | "bill";
   /** Present when this job was also persisted as a print_jobs row for remote (PRINT_JOB broadcast) dispatch. */
   jobId?: number;
+  /** "cloud" when `jobId` is a cloud print_jobs row seen from the shop PC's local server (shared/printJobOrigin.ts). */
+  origin?: "cloud";
 }
 
 /** One ticket's exact ESC/POS bytes, for the browser-print fallback to render (see escposInterpret.ts). */

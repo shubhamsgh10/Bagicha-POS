@@ -1,6 +1,7 @@
 import { apiUrl, timedFetch, withIdempotencyKey } from "@/lib/api";
 import type { PrinterConfig } from "@shared/print/types";
 import { createQueueCheckCache } from "@/lib/queueCheckCache";
+import { withPrintOrigin, type PrintJobOrigin } from "@shared/printJobOrigin";
 
 /** Wire shape of a PRINT_JOB broadcast / pending-jobs row (see server/printRoutes.ts). */
 export interface RemotePrintJob {
@@ -9,6 +10,12 @@ export interface RemotePrintJob {
   jobType: "kot" | "bill";
   printerId: string;
   payload: string; // base64 ESC/POS
+  /**
+   * "cloud" = a cloud print_jobs row, as seen from the shop PC's local server (local-first mode).
+   * Claim / release / ack then carry ?origin=cloud so the local server forwards them to the cloud.
+   * Absent = the database this client's API talks to (every other client, and the PC's own jobs).
+   */
+  origin?: PrintJobOrigin;
 }
 
 /** Executes an already-claimed job on this station's hardware (Electron IPC, RawBT, …). */
@@ -190,11 +197,11 @@ export function ownsPrinter(printerId: string): boolean {
 }
 
 /** Atomically claims a print_jobs row so only one station ever executes a given job. */
-async function claimJob(jobId: number): Promise<{ claimed: boolean; payload?: string }> {
+async function claimJob(jobId: number, origin?: PrintJobOrigin): Promise<{ claimed: boolean; payload?: string }> {
   try {
     // One-time key: a claim whose answer got lost would otherwise answer {claimed:false} on a resend
     // and strand the job for the 2-minute stale-claim window.
-    const res = await timedFetch(`/api/print/jobs/${jobId}/claim`, withIdempotencyKey({
+    const res = await timedFetch(withPrintOrigin(`/api/print/jobs/${jobId}/claim`, origin), withIdempotencyKey({
       method: "POST",
       credentials: "include",
     }));
@@ -211,9 +218,9 @@ export async function claimPrintJob(jobId: number): Promise<boolean> {
 }
 
 /** Returns a claimed-but-unprintable job to the pending pool so another station can rescue it. */
-export async function releasePrintJob(jobId: number, error?: string): Promise<void> {
+export async function releasePrintJob(jobId: number, error?: string, origin?: PrintJobOrigin): Promise<void> {
   try {
-    await fetch(apiUrl(`/api/print/jobs/${jobId}/release`), {
+    await fetch(apiUrl(withPrintOrigin(`/api/print/jobs/${jobId}/release`, origin)), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "include",
@@ -237,7 +244,7 @@ export async function claimAndExecute(
 ): Promise<void> {
   if (!job.jobId || !ownsPrinter(job.printerId)) return;
   if (canClaim && !(await canClaim(job.printerId))) return;
-  const claim = await claimJob(job.jobId);
+  const claim = await claimJob(job.jobId, job.origin);
   if (!claim.claimed) return; // another station (or this tab's direct print path) took it
   // A big ticket (the image-style KOT is tens of KB) is too large for the realtime broadcast (Pusher caps an
   // event at ~10 KB), so the broadcast carries no payload and the claim response is where it comes from.
@@ -247,20 +254,28 @@ export async function claimAndExecute(
     await executor({ ...job, payload });
   } catch (e: any) {
     console.warn("[printStation] executor failed, releasing job", job.jobId, e);
-    await releasePrintJob(job.jobId, e?.message ?? String(e));
+    await releasePrintJob(job.jobId, e?.message ?? String(e), job.origin);
   }
 }
 
-/** Catch-up: drain pending jobs for this station's printers (offline recovery path). */
-export async function pollPendingJobs(executor: PrintJobExecutor, canClaim?: CanClaimPredicate): Promise<void> {
+/**
+ * Catch-up: drain pending jobs for this station's printers (offline recovery path).
+ * `origin: "cloud"` asks the shop PC's local server for the CLOUD's pending jobs instead of its own,
+ * and tags each returned job so its claim / release / ack go to the cloud too.
+ */
+export async function pollPendingJobs(
+  executor: PrintJobExecutor,
+  canClaim?: CanClaimPredicate,
+  origin?: PrintJobOrigin,
+): Promise<void> {
   try {
     const owned = getOwnedPrinterIds();
     const qs = owned.length > 0 ? `?printerId=${encodeURIComponent(owned.join(","))}` : "";
-    const res = await fetch(apiUrl(`/api/print/jobs/pending${qs}`), { credentials: "include" });
+    const res = await fetch(apiUrl(withPrintOrigin(`/api/print/jobs/pending${qs}`, origin)), { credentials: "include" });
     if (!res.ok) return;
     const data = (await res.json()) as { jobs: RemotePrintJob[] };
     for (const job of data.jobs) {
-      await claimAndExecute(job, executor, canClaim);
+      await claimAndExecute({ ...job, origin }, executor, canClaim);
     }
   } catch {
     // network hiccup — the next poll trigger (reconnect/visibility) retries

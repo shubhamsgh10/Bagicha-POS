@@ -219,6 +219,9 @@ export function createCloudProxy(opts: CloudProxyOptions): RequestHandler {
 
       if (nextJar !== jar && req.session) (req.session as any).cloudCookies = nextJar;
 
+      // Background print plumbing for a cloud job (bootstrap.ts): pass the answer through untouched.
+      if ((req as any).cloudPassive) return sendUpstream();
+
       // The cloud no longer knows this person (its session expired or it restarted) but the local
       // session is still signed in: sign out locally too, or the app would sit on a screen where
       // every write fails.

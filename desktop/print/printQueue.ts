@@ -4,6 +4,7 @@ import { randomBytes } from "crypto";
 import { executePrintJob } from "./executor.js";
 import type { PrintJob, PrinterConfig } from "../types.js";
 import type { PrintLog } from "./printLog.js";
+import { printJobDedupKey, withPrintOrigin, type PrintJobOrigin } from "../../shared/printJobOrigin.js";
 
 export interface QueuedJob {
   id: string;
@@ -109,12 +110,14 @@ export class PrintQueue {
       // A job that carries its server print_jobs id is only a duplicate of the SAME id: the server
       // creates a second KOT job for an order only when there is a real new delta, so collapsing on
       // order+type+printer dropped genuinely new items (B added while A's ticket was printing).
+      // Cloud and local print_jobs ids are separate sequences (shop PC local mode), so the key carries the origin.
       const jobId = spec.printJob?.jobId;
+      const jobKey = jobId != null ? printJobDedupKey(jobId, spec.printJob.origin) : null;
       const duplicate = this.queue.find(
         (j) =>
           (j.status === "pending" || j.status === "processing" || j.status === "retrying") &&
-          (jobId != null
-            ? j.printJob.jobId === jobId
+          (jobKey != null
+            ? j.printJob.jobId != null && printJobDedupKey(j.printJob.jobId, j.printJob.origin) === jobKey
             : j.orderId === spec.orderId && j.ackType === spec.ackType && j.printJob.printerId === printerId),
       );
       if (duplicate) {
@@ -181,7 +184,7 @@ export class PrintQueue {
       // vs 5.0 s for a single ticket). The next ticket now starts as soon as this one is printed.
       // Printing is still strictly one at a time (`processing`); only the confirmation is detached.
       if (job.orderId && job.ackType) {
-        this.ackWithRetry(job.orderId, job.ackType, job.printJob.jobId, job.id)
+        this.ackWithRetry(job.orderId, job.ackType, job.printJob.jobId, job.id, job.printJob.origin)
           .then((ackOk) => {
             if (!ackOk) {
               console.error(`[printQueue] Job ${job.id} printed but ack permanently failed for order ${job.orderId}/${job.ackType}`);
@@ -231,7 +234,7 @@ export class PrintQueue {
         });
         // Give the durable job back to the pending pool so another station can rescue it.
         if (job.printJob.jobId) {
-          this.release(job.printJob.jobId, job.lastError).catch((e) =>
+          this.release(job.printJob.jobId, job.lastError, job.printJob.origin).catch((e) =>
             console.warn(`[printQueue] release failed for job ${job.id}:`, e),
           );
         }
@@ -253,10 +256,10 @@ export class PrintQueue {
     if (hasMore) setImmediate(() => this.processNext());
   }
 
-  private async release(jobId: number, error?: string): Promise<void> {
+  private async release(jobId: number, error?: string, origin?: PrintJobOrigin): Promise<void> {
     const base = this.getApiBase();
     const cookieHeader = await this.getCookieHeader();
-    const res = await fetch(`${base}/api/print/jobs/${jobId}/release`, {
+    const res = await fetch(`${base}${withPrintOrigin(`/api/print/jobs/${jobId}/release`, origin)}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -272,12 +275,13 @@ export class PrintQueue {
     type: "kot" | "bill",
     jobId: number | undefined,
     logId: string,
+    origin?: PrintJobOrigin,
   ): Promise<boolean> {
     const delays = this.ackDelays;
     for (let i = 0; i < delays.length; i++) {
       if (delays[i] > 0) await new Promise((r) => setTimeout(r, delays[i]));
       try {
-        await this.ack(orderId, type, jobId);
+        await this.ack(orderId, type, jobId, origin);
         return true;
       } catch (e) {
         console.warn(`[printQueue] ack attempt ${i + 1}/${delays.length} failed for job ${logId}:`, e);
@@ -286,10 +290,12 @@ export class PrintQueue {
     return false;
   }
 
-  private async ack(orderId: number, type: "kot" | "bill", jobId?: number): Promise<void> {
+  private async ack(orderId: number, type: "kot" | "bill", jobId?: number, origin?: PrintJobOrigin): Promise<void> {
     const base = this.getApiBase();
     const cookieHeader = await this.getCookieHeader();
-    const res = await fetch(`${base}/api/print/ack`, {
+    // A cloud job's ack must reach the cloud row: acked locally it stayed `claimed` and was reprinted
+    // by the catch-up poll once the 2-minute stale-claim window passed.
+    const res = await fetch(`${base}${withPrintOrigin("/api/print/ack", origin)}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

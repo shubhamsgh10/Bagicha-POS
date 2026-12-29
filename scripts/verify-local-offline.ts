@@ -64,6 +64,7 @@ async function main() {
   const wrote = (table: string, id: number) => feed.push({ v: ++version, table, id });
   const ctl = { down: false, hold: false, conflict: new Set<string>(), refuse: new Set<string>(), leaseSize: 3, nextOrderId: 9000, nextBill: 100, nextKot: 200 };
   const replays: Array<{ method: string; path: string; headers: http.IncomingHttpHeaders; body: any }> = [];
+  let pullsSeen = 0;
   const cloud = express();
   cloud.use((req, res, next) => {
     if (ctl.down) { req.socket.destroy(); return; }
@@ -83,6 +84,7 @@ async function main() {
     res.json({ table, rows, next: got.length === limit ? String(got[got.length - 1].id) : null });
   });
   cloud.get("/api/sync/pull", deviceAuth, async (req, res) => {
+    pullsSeen++;
     const since = Number(String(req.query.cursor).split(":")[0]);
     const cur = version;
     const last = new Map<string, number>();
@@ -131,6 +133,22 @@ async function main() {
     res.status(401).json({ message: "Wrong PIN" });
   });
   cloud.post("/api/auth/verify-pin", (_req, res) => res.json({ valid: true }));
+  // Cloud print_jobs (a phone's KOT/Bill): the PC must reach THESE for ?origin=cloud requests.
+  const cloudPrint: Array<{ method: string; path: string; cookie?: string; idem?: string; body: any }> = [];
+  const seenPrint = (req: express.Request) =>
+    cloudPrint.push({ method: req.method, path: req.originalUrl, cookie: req.headers.cookie, idem: req.headers["idempotency-key"] as string | undefined, body: (req as any).body });
+  cloud.post("/api/print/jobs/:id/claim", (req, res) => {
+    seenPrint(req);
+    if (req.params.id === "4010") return res.status(401).json({ message: "Not authenticated" });
+    if (req.params.id !== "5660") return res.json({ claimed: false });
+    res.json({ claimed: true, job: { jobId: 5660, orderId: 3033, jobType: "kot", printerId: "p1", payload: "Q0xPVUQ=" } });
+  });
+  cloud.post("/api/print/jobs/:id/release", (req, res) => { seenPrint(req); res.json({ ok: true }); });
+  cloud.post("/api/print/ack", (req, res) => { seenPrint(req); res.json({ ok: true, jobId: req.body.jobId }); });
+  cloud.get("/api/print/jobs/pending", (req, res) => {
+    seenPrint(req);
+    res.json({ jobs: [{ jobId: 5660, orderId: 3033, jobType: "kot", printerId: "p1", payload: "" }] });
+  });
   cloud.get("/api/crm/segments", (_req, res) => res.json({ segments: 1 }));
   // The replay endpoint: behaves like the cloud routes closely enough for the PC's rules.
   cloud.all("/api/*", async (req, res) => {
@@ -473,6 +491,49 @@ async function main() {
   await until(async () => (await lq(`SELECT count(*)::int AS n FROM local_outbox WHERE status='pending'`))[0].n === 0);
   const cancelReplay = replays.filter((x) => x.path.endsWith("/cancel")).pop();
   check("replayed cancel carries X-Replay-Approver and the staff actor (sm:7)", cancelReplay?.headers["x-replay-approver"] === "u:2" && cancelReplay?.headers["x-replay-actor"] === "sm:7");
+
+  // ── a phone's KOT: cloud print_jobs reached through the PC (shared/printJobOrigin.ts) ──
+  // Dec 2026: every cloud job sat `pending` because the PC claimed it from its LOCAL print_jobs.
+  {
+    const pc = new Client();
+    await pc.call("POST", "/api/auth/login", { username: "owner", password: "ownerpw" });
+    // A local job with the SAME id as the cloud one: the two id spaces overlap.
+    await lq(`INSERT INTO print_jobs (id, order_id, job_type, printer_id, payload, status) VALUES (5660, 1, 'kot', 'p1', 'TE9DQUw=', 'pending')`);
+    const pullsBefore = pullsSeen;
+    const printsBefore = cloudPrint.length;
+    r = await pc.call("POST", "/api/print/jobs/5660/claim?origin=cloud", undefined, { "Idempotency-Key": "claim-key-cloud-5660" });
+    check("a tagged claim reaches the CLOUD's print_jobs and returns its payload",
+      r.status === 200 && r.json?.claimed === true && r.json?.job?.payload === "Q0xPVUQ=", JSON.stringify(r.json));
+    const sent = cloudPrint[printsBefore];
+    check("...as the signed-in person (cloud cookie) with the one-time key forwarded",
+      sent?.path === "/api/print/jobs/5660/claim?origin=cloud" && sent?.cookie === "connect.sid=cloud-1" && sent?.idem === "claim-key-cloud-5660", JSON.stringify(sent));
+    check("...and leaves the LOCAL job with the same id untouched",
+      (await lq(`SELECT status FROM print_jobs WHERE id = 5660`))[0]?.status === "pending");
+    check("a tagged claim does not wait for a sync pull (read-your-writes skipped)", pullsBefore > 0 && pullsSeen === pullsBefore, `${pullsBefore} -> ${pullsSeen}`);
+    r = await pc.call("POST", "/api/print/jobs/5660/claim");
+    check("an UNTAGGED claim is still the PC's own local job", r.status === 200 && r.json?.claimed === true && r.json?.job?.payload === "TE9DQUw=", JSON.stringify(r.json));
+    r = await pc.call("GET", "/api/print/jobs/pending?printerId=p1&origin=cloud");
+    check("the catch-up poll can read the cloud's pending jobs",
+      r.status === 200 && r.json?.jobs?.[0]?.jobId === 5660 && cloudPrint.some((x) => x.method === "GET" && x.path === "/api/print/jobs/pending?printerId=p1&origin=cloud"));
+    r = await pc.call("POST", "/api/print/ack?origin=cloud", { orderId: 3033, type: "kot", jobId: 5660 });
+    check("a tagged ack marks the CLOUD row printed (else it is reclaimed and reprinted)",
+      r.status === 200 && cloudPrint.some((x) => x.path === "/api/print/ack?origin=cloud" && x.body?.jobId === 5660));
+    r = await pc.call("POST", "/api/print/jobs/5660/release?origin=cloud", { error: "paper out" });
+    check("a tagged release reaches the cloud", r.status === 200 && cloudPrint.some((x) => x.path === "/api/print/jobs/5660/release?origin=cloud" && x.body?.error === "paper out"));
+    r = await pc.call("POST", "/api/print/jobs/4010/claim?origin=cloud");
+    check("a cloud 401 on background print plumbing is passed through...", r.status === 401);
+    check("...and does NOT sign the PC out mid-service", (await pc.call("GET", "/api/auth/me")).json?.id === 1);
+    r = await pc.call("POST", "/api/print/kot?origin=cloud", { orderId: 999999 });
+    check("only claim/release/pending/ack are forwarded (a tagged /api/print/kot stays local)",
+      !cloudPrint.some((x) => x.path.startsWith("/api/print/kot")), String(r.status));
+    await goOffline();
+    r = await pc.call("POST", "/api/print/jobs/5660/claim?origin=cloud");
+    check("offline, a tagged claim answers ONLINE_ONLY instead of claiming a local job", r.status === 503 && r.json?.code === "ONLINE_ONLY");
+    await lq(`UPDATE print_jobs SET status='pending', claimed_at=NULL WHERE id = 5660`);
+    r = await pc.call("POST", "/api/print/jobs/5660/claim");
+    check("offline, the PC's own jobs still claim locally", r.status === 200 && r.json?.claimed === true);
+    await goOnline();
+  }
 
   // ── online limits stay: PIN lockout ──
   const probe = new Client();
